@@ -13,14 +13,47 @@ mod models;
 mod ui;
 
 use config::{load_config, save_config, AppConfig};
-use models::{AiSkill, AppTab, ConfirmTarget, McpServer, Package, SortColumn};
+use models::{AiSkill, AppTab, ConfirmActionType, ConfirmTarget, DriveSpace, McpServer, Package, PackageTabAction, PackagesViewParams, SettingsFormState, SortColumn};
 use ui::modal_confirm::ConfirmModalAction;
+
+fn setup_custom_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    let font_sources = [
+        ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("segoe_ui_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+        ("segoe_ui_symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+    ];
+
+    for (name, path) in font_sources {
+        if let Ok(data) = std::fs::read(path) {
+            fonts.font_data.insert(
+                name.to_string(),
+                egui::FontData::from_owned(data),
+            );
+
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(name.to_string());
+
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(name.to_string());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
 
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 700.0])
-            .with_min_inner_size([760.0, 500.0])
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([800.0, 520.0])
             .with_title("PacView - Universal System & AI Environment Manager"),
         ..Default::default()
     };
@@ -29,6 +62,7 @@ fn main() -> Result<(), eframe::Error> {
         "PacView",
         options,
         Box::new(|cc| {
+            setup_custom_fonts(&cc.egui_ctx);
             let mut app = PacViewApp::default();
             app.start_full_scan(cc.egui_ctx.clone());
             Box::new(app)
@@ -45,24 +79,30 @@ struct PacViewApp {
     packages: Vec<Package>,
     skills: Vec<AiSkill>,
     mcp_servers: Vec<McpServer>,
+    drive_space: Option<DriveSpace>,
 
     // Loading flags
     is_scanning_packages: bool,
     is_scanning_skills: bool,
     is_scanning_mcp: bool,
-    uninstalling_id: Option<String>,
+    action_in_progress_msg: Option<String>,
     error_message: Option<String>,
 
     // Receivers
     rx_packages: Option<Receiver<Vec<Package>>>,
     rx_skills: Option<Receiver<Vec<AiSkill>>>,
     rx_mcp: Option<Receiver<Vec<McpServer>>>,
-    rx_uninstall: Option<Receiver<Result<(), String>>>,
+    rx_action: Option<Receiver<Result<(), String>>>,
+    rx_mcp_test: Option<Receiver<Result<String, String>>>,
 
     // Filters
     disabled_package_sources: HashSet<String>,
     disabled_skill_providers: HashSet<String>,
     disabled_mcp_clients: HashSet<String>,
+    show_only_outdated: bool,
+
+    // Multi-Selection
+    selected_package_ids: HashSet<String>,
 
     // Sorting (Packages)
     sort_column: SortColumn,
@@ -71,13 +111,12 @@ struct PacViewApp {
     // Dialogs
     confirm_dialog: Option<ConfirmTarget>,
     show_settings: bool,
+    inspecting_mcp_server: Option<McpServer>,
+    mcp_test_output: Option<String>,
+    is_testing_mcp: bool,
 
-    // Settings form inputs
-    new_manager_name: String,
-    new_manager_list: String,
-    new_manager_uninstall: String,
-    new_skill_path: String,
-    settings_form_error: Option<String>,
+    // Settings form state
+    settings_form: SettingsFormState,
 }
 
 impl Default for PacViewApp {
@@ -90,33 +129,37 @@ impl Default for PacViewApp {
             packages: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            drive_space: None,
             is_scanning_packages: true,
             is_scanning_skills: true,
             is_scanning_mcp: true,
-            uninstalling_id: None,
+            action_in_progress_msg: None,
             error_message: None,
             rx_packages: None,
             rx_skills: None,
             rx_mcp: None,
-            rx_uninstall: None,
+            rx_action: None,
+            rx_mcp_test: None,
             disabled_package_sources: HashSet::new(),
             disabled_skill_providers: HashSet::new(),
             disabled_mcp_clients: HashSet::new(),
+            show_only_outdated: false,
+            selected_package_ids: HashSet::new(),
             sort_column: SortColumn::Size,
             sort_ascending: false,
             confirm_dialog: None,
             show_settings: false,
-            new_manager_name: String::new(),
-            new_manager_list: String::new(),
-            new_manager_uninstall: String::new(),
-            new_skill_path: String::new(),
-            settings_form_error: None,
+            inspecting_mcp_server: None,
+            mcp_test_output: None,
+            is_testing_mcp: false,
+            settings_form: SettingsFormState::default(),
         }
     }
 }
 
 impl PacViewApp {
     fn start_full_scan(&mut self, ctx: egui::Context) {
+        self.drive_space = managers::get_system_drive_space();
         self.start_package_scan(ctx.clone());
         self.start_skills_scan(ctx.clone());
         self.start_mcp_scan(ctx);
@@ -124,6 +167,7 @@ impl PacViewApp {
 
     fn start_package_scan(&mut self, ctx: egui::Context) {
         self.is_scanning_packages = true;
+        self.drive_space = managers::get_system_drive_space();
         let (tx, rx) = channel();
         self.rx_packages = Some(rx);
         let custom_managers = self.config.custom_managers.clone();
@@ -160,14 +204,53 @@ impl PacViewApp {
         });
     }
 
-    fn trigger_uninstall(&mut self, ctx: egui::Context, source: String, id: String) {
-        self.uninstalling_id = Some(id.clone());
+    fn trigger_single_uninstall(&mut self, ctx: egui::Context, source: String, id: String) {
+        self.action_in_progress_msg = Some(format!("Uninstalling package: {}", id));
         let (tx, rx) = channel();
-        self.rx_uninstall = Some(rx);
+        self.rx_action = Some(rx);
         let custom_managers = self.config.custom_managers.clone();
 
         thread::spawn(move || {
             let res = managers::uninstall(&source, &id, &custom_managers);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_batch_uninstall(&mut self, ctx: egui::Context, pkgs: Vec<(String, String, String, Option<u64>)>) {
+        self.action_in_progress_msg = Some(format!("Batch uninstalling {} package(s)...", pkgs.len()));
+        let (tx, rx) = channel();
+        self.rx_action = Some(rx);
+        let custom_managers = self.config.custom_managers.clone();
+
+        thread::spawn(move || {
+            for (_name, source, id, _) in pkgs {
+                let _ = managers::uninstall(&source, &id, &custom_managers);
+            }
+            let _ = tx.send(Ok(()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_update(&mut self, ctx: egui::Context, source: String, id: String) {
+        self.action_in_progress_msg = Some(format!("Updating {} ({}) to latest version...", id, source));
+        let (tx, rx) = channel();
+        self.rx_action = Some(rx);
+
+        thread::spawn(move || {
+            let res = managers::update(&source, &id);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_mcp_test(&mut self, ctx: egui::Context, server: McpServer) {
+        self.is_testing_mcp = true;
+        let (tx, rx) = channel();
+        self.rx_mcp_test = Some(rx);
+
+        thread::spawn(move || {
+            let res = mcp::test_mcp_server(&server);
             let _ = tx.send(res);
             ctx.request_repaint();
         });
@@ -203,11 +286,12 @@ impl eframe::App for PacViewApp {
             }
         }
 
-        // Poll Uninstall
-        if let Some(rx) = &self.rx_uninstall {
+        // Poll Action (Uninstall / Batch Uninstall / Update)
+        if let Some(rx) = &self.rx_action {
             if let Ok(result) = rx.try_recv() {
-                self.uninstalling_id = None;
-                self.rx_uninstall = None;
+                self.action_in_progress_msg = None;
+                self.rx_action = None;
+                self.selected_package_ids.clear();
                 match result {
                     Ok(_) => {
                         self.start_package_scan(ctx.clone());
@@ -219,7 +303,19 @@ impl eframe::App for PacViewApp {
             }
         }
 
-        let mut request_uninstall_target = None;
+        // Poll MCP Test Run
+        if let Some(rx) = &self.rx_mcp_test {
+            if let Ok(result) = rx.try_recv() {
+                self.is_testing_mcp = false;
+                self.rx_mcp_test = None;
+                match result {
+                    Ok(out) => self.mcp_test_output = Some(out),
+                    Err(e) => self.mcp_test_output = Some(format!("Error: {}", e)),
+                }
+            }
+        }
+
+        let mut package_action = None;
         let mut request_rescan = false;
         let mut dismiss_err = false;
 
@@ -256,12 +352,20 @@ impl eframe::App for PacViewApp {
 
             ui.add_space(6.0);
 
-            // Search Bar
+            // Search & Outdated Bar
             ui.horizontal(|ui| {
                 ui.label("🔍 Search:");
                 ui.text_edit_singleline(&mut self.filter_query);
                 if !self.filter_query.is_empty() && ui.button("✖").clicked() {
                     self.filter_query.clear();
+                }
+
+                if self.active_tab == AppTab::Packages {
+                    let outdated_count = self.packages.iter().filter(|p| p.is_outdated()).count();
+                    if outdated_count > 0 {
+                        ui.separator();
+                        ui.checkbox(&mut self.show_only_outdated, format!("⬆ Show Outdated Only ({})", outdated_count));
+                    }
                 }
             });
 
@@ -300,13 +404,13 @@ impl eframe::App for PacViewApp {
             ui.separator();
 
             // Progress / Status overlays
-            if let Some(id) = &self.uninstalling_id {
+            if let Some(msg) = &self.action_in_progress_msg {
                 ui.vertical_centered(|ui| {
                     ui.add_space(30.0);
                     ui.spinner();
                     ui.add_space(8.0);
-                    ui.label(format!("Uninstalling package: {}", id));
-                    ui.label(egui::RichText::new("Freeing disk space and removing files...").weak());
+                    ui.label(egui::RichText::new(msg).strong());
+                    ui.label(egui::RichText::new("Executing system process in background...").weak());
                 });
             } else if let Some(err) = &self.error_message {
                 ui.vertical_centered(|ui| {
@@ -329,28 +433,23 @@ impl eframe::App for PacViewApp {
                                 ui.label(egui::RichText::new("Checking Winget registry, NPM, Pip, Choco, Bun and custom tools").weak());
                             });
                         } else {
-                            let mut sort_toggle = None;
+                            let params = PackagesViewParams {
+                                packages: &self.packages,
+                                filter_query: &self.filter_query,
+                                disabled_sources: &self.disabled_package_sources,
+                                show_only_outdated: self.show_only_outdated,
+                                selected_ids: &self.selected_package_ids,
+                                sort_column: self.sort_column,
+                                sort_ascending: self.sort_ascending,
+                                drive_space: self.drive_space,
+                            };
                             ui::tab_packages::render_packages_tab(
                                 ui,
-                                &self.packages,
-                                &self.filter_query,
-                                &self.disabled_package_sources,
-                                self.sort_column,
-                                self.sort_ascending,
-                                &self.config.custom_managers,
-                                |col| sort_toggle = Some(col),
-                                |name, source, id, size_str| {
-                                    request_uninstall_target = Some((name, source, id, size_str));
+                                &params,
+                                |action| {
+                                    package_action = Some(action);
                                 },
                             );
-                            if let Some(col) = sort_toggle {
-                                if self.sort_column == col {
-                                    self.sort_ascending = !self.sort_ascending;
-                                } else {
-                                    self.sort_column = col;
-                                    self.sort_ascending = col != SortColumn::Size;
-                                }
-                            }
                         }
                     }
                     AppTab::AiSkills => {
@@ -386,6 +485,10 @@ impl eframe::App for PacViewApp {
                                 &self.mcp_servers,
                                 &self.filter_query,
                                 &mut self.disabled_mcp_clients,
+                                |server| {
+                                    self.inspecting_mcp_server = Some(server);
+                                    self.mcp_test_output = None;
+                                },
                             );
                         }
                     }
@@ -402,18 +505,53 @@ impl eframe::App for PacViewApp {
             self.start_full_scan(ctx.clone());
         }
 
-        // Handle Uninstall Request
-        if let Some((name, source, id, size_str)) = request_uninstall_target {
-            if self.config.confirm_uninstall {
-                self.confirm_dialog = Some(ConfirmTarget {
-                    name,
-                    source,
-                    id,
-                    size_str,
-                    dont_show_again: false,
-                });
-            } else {
-                self.trigger_uninstall(ctx.clone(), source, id);
+        // Handle Package Action
+        if let Some(action) = package_action {
+            match action {
+                PackageTabAction::Sort(col) => {
+                    if self.sort_column == col {
+                        self.sort_ascending = !self.sort_ascending;
+                    } else {
+                        self.sort_column = col;
+                        self.sort_ascending = col != SortColumn::Size;
+                    }
+                }
+                PackageTabAction::ToggleSelect(key) => {
+                    if self.selected_package_ids.contains(&key) {
+                        self.selected_package_ids.remove(&key);
+                    } else {
+                        self.selected_package_ids.insert(key);
+                    }
+                }
+                PackageTabAction::SelectAll(all_keys) => {
+                    self.selected_package_ids = all_keys.into_iter().collect();
+                }
+                PackageTabAction::ClearSelection => {
+                    self.selected_package_ids.clear();
+                }
+                PackageTabAction::RequestUpdate { source, id } => {
+                    self.trigger_update(ctx.clone(), source, id);
+                }
+                PackageTabAction::RequestSingleUninstall { name, source, id, size_str } => {
+                    if self.config.confirm_uninstall {
+                        self.confirm_dialog = Some(ConfirmTarget {
+                            action: ConfirmActionType::SingleUninstall { name, source, id, size_str },
+                            dont_show_again: false,
+                        });
+                    } else {
+                        self.trigger_single_uninstall(ctx.clone(), source, id);
+                    }
+                }
+                PackageTabAction::RequestBatchUninstall { pkgs, total_size_str } => {
+                    if self.config.confirm_uninstall {
+                        self.confirm_dialog = Some(ConfirmTarget {
+                            action: ConfirmActionType::BatchUninstall { packages: pkgs, total_size_str },
+                            dont_show_again: false,
+                        });
+                    } else {
+                        self.trigger_batch_uninstall(ctx.clone(), pkgs);
+                    }
+                }
             }
         }
 
@@ -432,9 +570,44 @@ impl eframe::App for PacViewApp {
                         self.config.confirm_uninstall = false;
                         save_config(&self.config);
                     }
-                    self.trigger_uninstall(ctx.clone(), target.source, target.id);
+                    match target.action {
+                        ConfirmActionType::SingleUninstall { source, id, .. } => {
+                            self.trigger_single_uninstall(ctx.clone(), source, id);
+                        }
+                        ConfirmActionType::BatchUninstall { packages, .. } => {
+                            self.trigger_batch_uninstall(ctx.clone(), packages);
+                        }
+                    }
                     self.confirm_dialog = None;
                 }
+            }
+        }
+
+        // Render MCP Inspector Modal
+        if let Some(server) = self.inspecting_mcp_server.clone() {
+            let ctx_clone = ctx.clone();
+            let mut close_inspector = false;
+            let mut trigger_test = false;
+
+            ui::tab_mcp::render_mcp_inspector_modal(
+                ctx,
+                &server,
+                &self.mcp_test_output,
+                self.is_testing_mcp,
+                || {
+                    trigger_test = true;
+                },
+                || {
+                    close_inspector = true;
+                },
+            );
+
+            if trigger_test {
+                self.trigger_mcp_test(ctx_clone, server);
+            }
+            if close_inspector {
+                self.inspecting_mcp_server = None;
+                self.mcp_test_output = None;
             }
         }
 
@@ -444,11 +617,7 @@ impl eframe::App for PacViewApp {
                 ctx,
                 &mut self.show_settings,
                 &mut self.config,
-                &mut self.new_manager_name,
-                &mut self.new_manager_list,
-                &mut self.new_manager_uninstall,
-                &mut self.new_skill_path,
-                &mut self.settings_form_error,
+                &mut self.settings_form,
             );
             if res.rescan_needed {
                 self.start_full_scan(ctx.clone());

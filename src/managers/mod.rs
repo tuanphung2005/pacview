@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,9 +10,44 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 use crate::config::CustomManager;
-use crate::models::Package;
+use crate::models::{DriveSpace, Package};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        lpDirectoryName: *const u16,
+        lpFreeBytesAvailableToCaller: *mut u64,
+        lpTotalNumberOfBytes: *mut u64,
+        lpTotalNumberOfFreeBytes: *mut u64,
+    ) -> i32;
+}
+
+pub fn get_system_drive_space() -> Option<DriveSpace> {
+    let root_path: Vec<u16> = OsStr::new("C:\\\0").encode_wide().collect();
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free_total: u64 = 0;
+
+    let res = unsafe {
+        GetDiskFreeSpaceExW(
+            root_path.as_ptr(),
+            &mut free_avail,
+            &mut total,
+            &mut free_total,
+        )
+    };
+
+    if res != 0 && total > 0 {
+        Some(DriveSpace {
+            total_bytes: total,
+            free_bytes: free_total,
+        })
+    } else {
+        None
+    }
+}
 
 pub fn format_size(size_bytes: Option<u64>) -> String {
     match size_bytes {
@@ -115,6 +152,13 @@ pub fn list_winget() -> Vec<Package> {
                     let id = parts[1].trim().to_string();
                     let version = parts[2].trim().to_string();
 
+                    // If winget outputs Available version column (e.g. len >= 4 and not just "winget")
+                    let latest_version = if parts.len() >= 4 && parts[3] != "winget" && parts[3] != "msstore" {
+                        Some(parts[3].trim().to_string())
+                    } else {
+                        None
+                    };
+
                     let name_lower = name.to_lowercase();
                     let id_lower = id.to_lowercase();
                     
@@ -126,6 +170,7 @@ pub fn list_winget() -> Vec<Package> {
                         name,
                         id,
                         version,
+                        latest_version,
                         source: "Winget".to_string(),
                         size_bytes,
                     });
@@ -146,6 +191,16 @@ pub fn uninstall_winget(id: &str) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("Failed to uninstall via Winget".into()) }
 }
 
+pub fn update_winget(id: &str) -> Result<(), String> {
+    let status = Command::new("winget")
+        .args(["upgrade", "--id", id, "--silent", "--accept-source-agreements"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() { Ok(()) } else { Err("Failed to update via Winget".into()) }
+}
+
 #[derive(Deserialize)]
 struct NpmList {
     dependencies: Option<std::collections::HashMap<String, NpmDep>>,
@@ -153,6 +208,12 @@ struct NpmList {
 #[derive(Deserialize)]
 struct NpmDep {
     version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NpmOutdatedItem {
+    current: Option<String>,
+    latest: Option<String>,
 }
 
 fn get_npm_root() -> Option<PathBuf> {
@@ -172,9 +233,34 @@ fn get_npm_root() -> Option<PathBuf> {
     None
 }
 
+fn get_npm_outdated() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let output = Command::new("cmd")
+        .args(["/c", "npm outdated -g --json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if let Ok(output) = output {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Ok(parsed) = serde_json::from_str::<HashMap<String, NpmOutdatedItem>>(&stdout) {
+            for (pkg, item) in parsed {
+                if let Some(latest) = item.latest {
+                    if let Some(current) = item.current {
+                        if latest != current {
+                            map.insert(pkg, latest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
 pub fn list_npm() -> Vec<Package> {
     let mut packages = Vec::new();
     let npm_root = get_npm_root();
+    let outdated = get_npm_outdated();
 
     let output = Command::new("cmd")
         .args(["/c", "npm ls -g --depth=0 --json"])
@@ -197,10 +283,13 @@ pub fn list_npm() -> Vec<Package> {
                         }
                     }
 
+                    let latest_version = outdated.get(&name).cloned();
+
                     packages.push(Package {
                         name: name.clone(),
                         id: name,
                         version: dep.version.unwrap_or_default(),
+                        latest_version,
                         source: "NPM".to_string(),
                         size_bytes,
                     });
@@ -219,6 +308,16 @@ pub fn uninstall_npm(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         
     if status.success() { Ok(()) } else { Err("Failed to uninstall via NPM".into()) }
+}
+
+pub fn update_npm(id: &str) -> Result<(), String> {
+    let status = Command::new("cmd")
+        .args(["/c", &format!("npm install -g {}@latest", id)])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() { Ok(()) } else { Err("Failed to update via NPM".into()) }
 }
 
 #[derive(Deserialize)]
@@ -242,6 +341,7 @@ pub fn list_pip() -> Vec<Package> {
                     name: pkg.name.clone(),
                     id: pkg.name,
                     version: pkg.version,
+                    latest_version: None,
                     source: "Pip".to_string(),
                     size_bytes: None,
                 });
@@ -261,9 +361,41 @@ pub fn uninstall_pip(id: &str) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("Failed to uninstall via Pip".into()) }
 }
 
+pub fn update_pip(id: &str) -> Result<(), String> {
+    let status = Command::new("cmd")
+        .args(["/c", &format!("pip install --upgrade {}", id)])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() { Ok(()) } else { Err("Failed to update via Pip".into()) }
+}
+
+fn get_choco_outdated() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let output = Command::new("cmd")
+        .args(["/c", "choco outdated --limit-output"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if let Ok(output) = output {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() >= 3 {
+                let name = parts[0].trim().to_string();
+                let latest = parts[2].trim().to_string();
+                map.insert(name, latest);
+            }
+        }
+    }
+    map
+}
+
 pub fn list_choco() -> Vec<Package> {
     let mut packages = Vec::new();
     let choco_lib = Path::new(r"C:\ProgramData\chocolatey\lib");
+    let outdated = get_choco_outdated();
 
     let output = Command::new("cmd")
         .args(["/c", "choco list --local-only --limit-output"])
@@ -291,10 +423,13 @@ pub fn list_choco() -> Vec<Package> {
                     }
                 }
 
+                let latest_version = outdated.get(&name).cloned();
+
                 packages.push(Package {
                     name: name.clone(),
                     id: name,
                     version,
+                    latest_version,
                     source: "Choco".to_string(),
                     size_bytes,
                 });
@@ -312,6 +447,16 @@ pub fn uninstall_choco(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         
     if status.success() { Ok(()) } else { Err("Failed to uninstall via Choco".into()) }
+}
+
+pub fn update_choco(id: &str) -> Result<(), String> {
+    let status = Command::new("cmd")
+        .args(["/c", &format!("choco upgrade -y {}", id)])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() { Ok(()) } else { Err("Failed to update via Choco".into()) }
 }
 
 fn get_bun_global_modules() -> Option<PathBuf> {
@@ -359,6 +504,7 @@ pub fn list_bun() -> Vec<Package> {
                                 name: name.to_string(),
                                 id: name.to_string(),
                                 version: version.to_string(),
+                                latest_version: None,
                                 source: "Bun".to_string(),
                                 size_bytes,
                             });
@@ -379,6 +525,16 @@ pub fn uninstall_bun(id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         
     if status.success() { Ok(()) } else { Err("Failed to uninstall via Bun".into()) }
+}
+
+pub fn update_bun(id: &str) -> Result<(), String> {
+    let status = Command::new("cmd")
+        .args(["/c", &format!("bun add -g {}@latest", id)])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+
+    if status.success() { Ok(()) } else { Err("Failed to update via Bun".into()) }
 }
 
 pub fn list_custom(custom: &CustomManager) -> Vec<Package> {
@@ -403,6 +559,7 @@ pub fn list_custom(custom: &CustomManager) -> Vec<Package> {
                         name: parts[0].trim().to_string(),
                         id: parts[0].trim().to_string(),
                         version: parts[1].trim().to_string(),
+                        latest_version: None,
                         source: custom.name.clone(),
                         size_bytes: None,
                     });
@@ -422,6 +579,7 @@ pub fn list_custom(custom: &CustomManager) -> Vec<Package> {
                     name: raw_name.to_string(),
                     id: raw_name.to_string(),
                     version: raw_version.to_string(),
+                    latest_version: None,
                     source: custom.name.clone(),
                     size_bytes: None,
                 });
@@ -463,7 +621,7 @@ pub fn scan_all_local(custom_managers: &[CustomManager]) -> Vec<Package> {
         }
     }
 
-    all.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    all.sort_by_key(|a| a.name.to_lowercase());
     all
 }
 
@@ -481,5 +639,16 @@ pub fn uninstall(source: &str, id: &str, custom_managers: &[CustomManager]) -> R
                 Err(format!("Unknown package manager: {}", other))
             }
         }
+    }
+}
+
+pub fn update(source: &str, id: &str) -> Result<(), String> {
+    match source {
+        "Winget" => update_winget(id),
+        "NPM" => update_npm(id),
+        "Pip" => update_pip(id),
+        "Choco" => update_choco(id),
+        "Bun" => update_bun(id),
+        other => Err(format!("Automatic update not supported for {}", other)),
     }
 }
